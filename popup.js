@@ -1,39 +1,42 @@
 (() => {
   // ─── Elements ──────────────────────────────────────────────────────────────
-  const btnPlayPause    = document.getElementById('btn-playpause');
-  const btnStop         = document.getElementById('btn-stop');
-  const btnPrev         = document.getElementById('btn-prev');
-  const btnNext         = document.getElementById('btn-next');
-  const playpauseIcon   = document.getElementById('playpause-icon');
-  const playpauseLabel  = document.getElementById('playpause-label');
-  const statusBadge     = document.getElementById('status-badge');
-  const statusText      = document.getElementById('status-text');
-  const voiceSel        = document.getElementById('voice-select');
-  const rateRange       = document.getElementById('rate-range');
-  const pitchRange      = document.getElementById('pitch-range');
-  const rateVal         = document.getElementById('rate-val');
-  const pitchVal        = document.getElementById('pitch-val');
+  const btnPlayPause   = document.getElementById('btn-playpause');
+  const btnStop        = document.getElementById('btn-stop');
+  const btnPrev        = document.getElementById('btn-prev');
+  const btnNext        = document.getElementById('btn-next');
+  const playpauseIcon  = document.getElementById('playpause-icon');
+  const playpauseLabel = document.getElementById('playpause-label');
+  const statusBadge    = document.getElementById('status-badge');
+  const statusText     = document.getElementById('status-text');
+  const voiceSel       = document.getElementById('voice-select');
+  const rateRange      = document.getElementById('rate-range');
+  const pitchRange     = document.getElementById('pitch-range');
+  const rateVal        = document.getElementById('rate-val');
+  const pitchVal       = document.getElementById('pitch-val');
 
   // ─── State ─────────────────────────────────────────────────────────────────
-  // 'idle' | 'playing' | 'paused'
-  let uiState = 'idle';
+  let uiState      = 'idle';
   let lastSettings = null;
+  let activeTabId  = null;   // cached after first successful injection
 
   // ─── Voice population ──────────────────────────────────────────────────────
+  // Debounced: onvoiceschanged can fire several times in rapid succession.
+  let voiceTimer = null;
   function populateVoices() {
-    const voices = speechSynthesis.getVoices();
-    if (voices.length === 0) return;
-
-    const saved = localStorage.getItem('tts-voice') || '';
-    voiceSel.innerHTML = '<option value="">System Default</option>';
-
-    voices.forEach(voice => {
-      const opt = document.createElement('option');
-      opt.value = voice.name;
-      opt.textContent = `${voice.name} (${voice.lang})`;
-      if (voice.name === saved) opt.selected = true;
-      voiceSel.appendChild(opt);
-    });
+    clearTimeout(voiceTimer);
+    voiceTimer = setTimeout(() => {
+      const voices = speechSynthesis.getVoices();
+      if (!voices.length) return;
+      const saved = localStorage.getItem('tts-voice') || '';
+      voiceSel.innerHTML = '<option value="">System Default</option>';
+      for (const v of voices) {
+        const opt = document.createElement('option');
+        opt.value       = v.name;
+        opt.textContent = `${v.name} (${v.lang})`;
+        if (v.name === saved) opt.selected = true;
+        voiceSel.appendChild(opt);
+      }
+    }, 50);
   }
 
   speechSynthesis.onvoiceschanged = populateVoices;
@@ -55,25 +58,21 @@
   });
 
   (function restoreSettings() {
-    const savedRate  = localStorage.getItem('tts-rate');
-    const savedPitch = localStorage.getItem('tts-pitch');
-    if (savedRate)  { rateRange.value  = savedRate;  rateVal.textContent  = parseFloat(savedRate).toFixed(1)  + '×'; }
-    if (savedPitch) { pitchRange.value = savedPitch; pitchVal.textContent = parseFloat(savedPitch).toFixed(1); }
+    const r = localStorage.getItem('tts-rate');
+    const p = localStorage.getItem('tts-pitch');
+    if (r) { rateRange.value  = r; rateVal.textContent  = parseFloat(r).toFixed(1) + '×'; }
+    if (p) { pitchRange.value = p; pitchVal.textContent = parseFloat(p).toFixed(1); }
   })();
 
   // ─── UI state ──────────────────────────────────────────────────────────────
   function setUIState(state) {
     uiState = state;
-
-    // Status badge
-    statusBadge.className = 'status-badge ' + (state === 'idle' ? '' : state);
-    statusText.textContent = state === 'idle' ? 'Ready'
-                           : state === 'playing' ? 'Speaking…'
-                           : 'Paused';
-
-    // Play/Pause toggle
     const isPlaying = state === 'playing';
     const isPaused  = state === 'paused';
+    const active    = state !== 'idle';
+
+    statusBadge.className      = 'status-badge' + (active ? ' ' + state : '');
+    statusText.textContent     = isPlaying ? 'Speaking…' : isPaused ? 'Paused' : 'Ready';
 
     btnPlayPause.classList.toggle('is-playing', isPlaying);
     playpauseIcon.textContent  = isPlaying ? '⏸' : '▶';
@@ -81,31 +80,41 @@
     btnPlayPause.title         = isPlaying ? 'Pause' : isPaused ? 'Resume' : 'Play';
     btnPlayPause.disabled      = false;
 
-    // Navigation / stop buttons active only when something is happening
-    const active = state !== 'idle';
     btnStop.disabled = !active;
     btnPrev.disabled = !active;
     btnNext.disabled = !active;
   }
 
   // ─── Communicate with content script ──────────────────────────────────────
+  // Inject content.js only once per tab; subsequent calls skip re-injection.
   function sendToContent(message) {
     return new Promise((resolve, reject) => {
       chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-        if (!tabs || !tabs.length) { reject(new Error('No active tab')); return; }
+        if (!tabs?.length) { reject(new Error('No active tab')); return; }
         const tabId = tabs[0].id;
+
+        const dispatch = () => {
+          chrome.tabs.sendMessage(tabId, message, (response) => {
+            if (chrome.runtime.lastError) {
+              reject(new Error(chrome.runtime.lastError.message));
+            } else {
+              activeTabId = tabId;
+              resolve(response);
+            }
+          });
+        };
+
+        // Skip re-injection if we already know the script is live in this tab
+        if (activeTabId === tabId) {
+          dispatch();
+          return;
+        }
 
         chrome.scripting.executeScript(
           { target: { tabId }, files: ['content.js'] },
           () => {
-            chrome.runtime.lastError; // suppress "already injected" error
-            chrome.tabs.sendMessage(tabId, message, (response) => {
-              if (chrome.runtime.lastError) {
-                reject(new Error(chrome.runtime.lastError.message));
-              } else {
-                resolve(response);
-              }
-            });
+            chrome.runtime.lastError; // suppress duplicate-injection error
+            dispatch();
           }
         );
       });
@@ -121,76 +130,52 @@
   }
 
   // ─── Button handlers ───────────────────────────────────────────────────────
-
-  // Single Play/Pause toggle
   btnPlayPause.addEventListener('click', async () => {
     if (uiState === 'idle') {
       lastSettings = getSettings();
       try {
         await sendToContent({ action: 'play', settings: lastSettings });
         setUIState('playing');
-      } catch (e) {
-        console.error('TTS play error:', e);
-      }
+      } catch (e) { console.error('TTS play:', e); }
     } else if (uiState === 'playing') {
       try {
         await sendToContent({ action: 'pause' });
         setUIState('paused');
-      } catch (e) {
-        console.error('TTS pause error:', e);
-      }
-    } else if (uiState === 'paused') {
+      } catch (e) { console.error('TTS pause:', e); }
+    } else {
       try {
         await sendToContent({ action: 'resume' });
         setUIState('playing');
-      } catch (e) {
-        console.error('TTS resume error:', e);
-      }
+      } catch (e) { console.error('TTS resume:', e); }
     }
   });
 
-  // Stop
   btnStop.addEventListener('click', async () => {
-    try {
-      await sendToContent({ action: 'stop' });
-    } catch (e) {
-      console.error('TTS stop error:', e);
-    } finally {
-      setUIState('idle');
-    }
+    try { await sendToContent({ action: 'stop' }); } catch (e) { console.error('TTS stop:', e); }
+    setUIState('idle');
   });
 
-  // Previous block
   btnPrev.addEventListener('click', async () => {
     try {
       await sendToContent({ action: 'prevBlock' });
       setUIState('playing');
-    } catch (e) {
-      console.error('TTS prev error:', e);
-    }
+    } catch (e) { console.error('TTS prev:', e); }
   });
 
-  // Next block
   btnNext.addEventListener('click', async () => {
     try {
       const resp = await sendToContent({ action: 'nextBlock' });
       setUIState(resp?.status === 'stopped' ? 'idle' : 'playing');
-    } catch (e) {
-      console.error('TTS next error:', e);
-    }
+    } catch (e) { console.error('TTS next:', e); }
   });
 
-  // ─── Sync on popup open ────────────────────────────────────────────────────
-  (async function syncState() {
+  // ─── Sync state on popup open ──────────────────────────────────────────────
+  (async () => {
     try {
       const resp = await sendToContent({ action: 'getState' });
-      if (resp) {
-        if (resp.isSpeaking && !resp.isPaused) setUIState('playing');
-        else if (resp.isSpeaking && resp.isPaused) setUIState('paused');
-        else setUIState('idle');
-      }
-    } catch {
-      setUIState('idle');
-    }
+      if (resp?.isSpeaking && !resp.isPaused) setUIState('playing');
+      else if (resp?.isSpeaking)              setUIState('paused');
+      else                                    setUIState('idle');
+    } catch { setUIState('idle'); }
   })();
 })();

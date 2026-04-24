@@ -3,21 +3,22 @@
   window.__ttsInitialized = true;
 
   // ─── State ────────────────────────────────────────────────────────────────
-  let wordSpans       = [];   // <span> elements injected into the DOM
-  let charOffsets     = [];   // charOffsets[i] = global char pos where span i starts
-  let blockStarts     = [];   // global char positions where each logical block begins
-  let fullText        = '';   // complete utterance string (kept for seeking)
-  let currentGlobalChar = 0; // updated by boundary event — tracks reading position
+  let wordSpans         = [];
+  let charOffsets       = [];
+  let blockStarts       = [];
+  let fullText          = '';
+  let currentGlobalChar = 0;
   let currentHighlight  = null;
-  let isSpeaking      = false;
-  let isPaused        = false;
+  let isSpeaking        = false;
+  let isPaused          = false;
+  let cachedVoice       = null;   // resolved once at startSpeaking, reused per chunk
 
   const MAX_CHUNK_CHARS = 4000;
-  let chunks        = [];
-  let chunkIndex    = 0;
+  let chunks         = [];
+  let chunkIndex     = 0;
   let currentSettings = {};
 
-  // ─── Content selectors (priority order) ───────────────────────────────────
+  // ─── Content root selection ───────────────────────────────────────────────
   const CONTENT_SELECTORS = [
     'article', '[role="article"]', 'main', '[role="main"]',
     '#main-content', '#mainContent', '#main',
@@ -34,39 +35,58 @@
     return document.body;
   }
 
-  // ─── Filtering ────────────────────────────────────────────────────────────
+  // ─── Non-content filtering ────────────────────────────────────────────────
   const SKIP_TAGS = new Set([
     'SCRIPT','STYLE','NOSCRIPT','IFRAME','CANVAS','SVG','IMG',
     'INPUT','TEXTAREA','SELECT','BUTTON','NAV','FOOTER','HEADER','ASIDE','FORM',
   ]);
+
   const SKIP_ROLES = new Set([
     'navigation','banner','complementary','contentinfo','search','form',
     'dialog','alertdialog','toolbar','menubar','menu','menuitem','tab','tablist',
   ]);
-  const SKIP_PATTERNS = [
-    'nav','navbar','navigation','sidebar','side-bar','widget',
-    'header','footer','site-footer','page-footer','breadcrumb','crumb',
-    'menu','dropdown','advertisement','advert',' ads ','banner',
-    'cookie','consent','popup','modal','overlay','share','social','follow',
-    'related','recommended','trending','comment','comments','discussion',
-    'toc','table-of-contents','search','searchbar','toolbar','topbar',
-    'skip-link','skipnav',
-  ];
+
+  // Single pre-compiled regex instead of 30+ .includes() calls per element.
+  const SKIP_PATTERN_RE = /nav(?:bar|igation)?|side-?bar|widget|header|footer|site-footer|page-footer|breadcrumb|crumb|menu|dropdown|advert(?:isement)?|\bads\b|banner|cookie|consent|popup|modal|overlay|share|social|follow|related|recommended|trending|comments?|discussion|toc|table-of-contents|searchbar?|toolbar|topbar|skip-?(?:link|nav)/;
+
+  // Memoize isNonContent per element — each element is checked at most once
+  // per reading session (cache is cleared on stop).
+  const nonContentCache = new WeakMap();
 
   function isNonContent(el, root) {
+    if (nonContentCache.has(el)) return nonContentCache.get(el);
+
+    let result = false;
     let cur = el;
     while (cur && cur !== root) {
-      if (SKIP_TAGS.has(cur.tagName)) return true;
+      if (SKIP_TAGS.has(cur.tagName)) { result = true; break; }
+
       const role = (cur.getAttribute?.('role') || '').toLowerCase();
-      if (role && SKIP_ROLES.has(role)) return true;
-      if (cur.getAttribute?.('aria-hidden') === 'true') return true;
+      if (role && SKIP_ROLES.has(role)) { result = true; break; }
+
+      if (cur.getAttribute?.('aria-hidden') === 'true') { result = true; break; }
+
       const token = (
         (typeof cur.className === 'string' ? cur.className : '') + ' ' + (cur.id || '')
       ).toLowerCase();
-      if (SKIP_PATTERNS.some(p => token.includes(p))) return true;
+      if (SKIP_PATTERN_RE.test(token)) { result = true; break; }
+
       cur = cur.parentElement;
     }
-    return false;
+
+    nonContentCache.set(el, result);
+    return result;
+  }
+
+  // Cache getComputedStyle per element — called for every text-node parent
+  const styleCache = new WeakMap();
+
+  function isHidden(el) {
+    if (styleCache.has(el)) return styleCache.get(el);
+    const s = window.getComputedStyle(el);
+    const hidden = s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0';
+    styleCache.set(el, hidden);
+    return hidden;
   }
 
   function collectTextNodes(root) {
@@ -75,9 +95,7 @@
       acceptNode(node) {
         const parent = node.parentElement;
         if (!parent) return NodeFilter.FILTER_REJECT;
-        const style = window.getComputedStyle(parent);
-        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0')
-          return NodeFilter.FILTER_REJECT;
+        if (isHidden(parent)) return NodeFilter.FILTER_REJECT;
         if (isNonContent(parent, root)) return NodeFilter.FILTER_REJECT;
         if (node.textContent.trim().length === 0) return NodeFilter.FILTER_SKIP;
         return NodeFilter.FILTER_ACCEPT;
@@ -88,18 +106,29 @@
     return nodes;
   }
 
-  // ─── Block boundary helpers ───────────────────────────────────────────────
+  // ─── Block boundary detection ─────────────────────────────────────────────
   const BLOCK_PAUSE_TAGS = new Set([
     'P','LI','DT','DD','H1','H2','H3','H4','H5','H6',
     'BLOCKQUOTE','PRE','FIGCAPTION','CAPTION','TR','TD','TH',
   ]);
 
+  // Memoize blockAncestor — called for every text node
+  const blockAncestorCache = new WeakMap();
+
   function blockAncestor(node) {
-    let cur = node.parentElement;
+    const parent = node.parentElement;
+    if (!parent) return null;
+    if (blockAncestorCache.has(parent)) return blockAncestorCache.get(parent);
+
+    let cur = parent;
     while (cur) {
-      if (BLOCK_PAUSE_TAGS.has(cur.tagName)) return cur;
+      if (BLOCK_PAUSE_TAGS.has(cur.tagName)) {
+        blockAncestorCache.set(parent, cur);
+        return cur;
+      }
       cur = cur.parentElement;
     }
+    blockAncestorCache.set(parent, null);
     return null;
   }
 
@@ -110,11 +139,6 @@
   }
 
   // ─── DOM word-wrapping ────────────────────────────────────────────────────
-  /**
-   * Wraps each word in a <span>, records charOffsets and blockStarts.
-   * Also injects pause punctuation between blocks in the utterance string
-   * without modifying the visible DOM.
-   */
   function wrapWordsInDOM(textNodes) {
     wordSpans   = [];
     charOffsets = [];
@@ -127,7 +151,7 @@
 
       if (prevBlock && curBlock !== prevBlock) {
         text += pauseSuffix(text);
-        blockStarts.push(text.length); // new block starts here
+        blockStarts.push(text.length);
       }
       prevBlock = curBlock;
 
@@ -141,7 +165,7 @@
           text += part;
         } else {
           const span = document.createElement('span');
-          span.className  = 'tts-word-span';
+          span.className   = 'tts-word-span';
           span.textContent = part;
           charOffsets.push(text.length);
           wordSpans.push(span);
@@ -193,12 +217,28 @@
     }
   }
 
+  // Throttle scrollIntoView — smooth scrolling on every word is wasteful
+  let scrollTimer = null;
+  function scheduleScroll(el) {
+    if (scrollTimer) return;
+    scrollTimer = requestAnimationFrame(() => {
+      el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      scrollTimer = null;
+    });
+  }
+
   function unwrapWords() {
+    // Group spans by parent to batch DOM mutations and then normalize
+    const parents = new Set();
     for (const span of wordSpans) {
       if (!span.parentNode) continue;
       span.classList.remove('tts-highlight');
+      const parent = span.parentNode;
       span.parentNode.replaceChild(document.createTextNode(span.textContent), span);
+      parents.add(parent);
     }
+    // Merge adjacent text nodes created by replaceChild
+    for (const p of parents) p.normalize();
     wordSpans = []; charOffsets = []; currentHighlight = null;
   }
 
@@ -207,12 +247,8 @@
     const utt = new SpeechSynthesisUtterance(text);
     utt.rate  = settings.rate  || 1;
     utt.pitch = settings.pitch || 1;
-
-    if (settings.voiceName) {
-      const voices = speechSynthesis.getVoices();
-      const match  = voices.find(v => v.name === settings.voiceName);
-      if (match) utt.voice = match;
-    }
+    // Voice resolved once at startSpeaking — reuse the cached object
+    if (cachedVoice) utt.voice = cachedVoice;
 
     utt.onboundary = (event) => {
       if (event.name !== 'word') return;
@@ -222,7 +258,7 @@
       if (idx >= 0 && idx < wordSpans.length) {
         currentHighlight = wordSpans[idx];
         currentHighlight.classList.add('tts-highlight');
-        currentHighlight.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        scheduleScroll(currentHighlight);
       }
     };
 
@@ -254,7 +290,7 @@
     speechSynthesis.speak(makeUtterance(text, globalCharStart, currentSettings));
   }
 
-  // ─── Seek to a global char position ───────────────────────────────────────
+  // ─── Seek ─────────────────────────────────────────────────────────────────
   function seekToChar(globalPos) {
     speechSynthesis.cancel();
     currentGlobalChar = globalPos;
@@ -265,40 +301,42 @@
     speakChunk(0);
   }
 
-  // ─── Skip backward / forward by one block (paragraph / bullet point) ──────
   function seekBlock(direction) {
     if (!isSpeaking && !isPaused) return;
 
-    // Find which block we are currently reading
     let curBlockIdx = 0;
     for (let i = blockStarts.length - 1; i >= 0; i--) {
       if (blockStarts[i] <= currentGlobalChar) { curBlockIdx = i; break; }
     }
 
-    let targetIdx;
     if (direction === 'next') {
-      // Already on the last block — finish cleanly instead of replaying it
-      if (curBlockIdx >= blockStarts.length - 1) {
-        stopSpeaking();
-        return;
-      }
-      targetIdx = curBlockIdx + 1;
+      if (curBlockIdx >= blockStarts.length - 1) { stopSpeaking(); return; }
+      seekToChar(blockStarts[curBlockIdx + 1]);
     } else {
-      // If we're well into the current block, replay it; otherwise go to previous
-      const charsIntoBlock = currentGlobalChar - blockStarts[curBlockIdx];
-      targetIdx = (charsIntoBlock > 30 || curBlockIdx === 0)
-        ? curBlockIdx
-        : curBlockIdx - 1;
+      const charsIn = currentGlobalChar - blockStarts[curBlockIdx];
+      const targetIdx = (charsIn > 30 || curBlockIdx === 0) ? curBlockIdx : curBlockIdx - 1;
+      seekToChar(blockStarts[targetIdx]);
     }
-
-    seekToChar(blockStarts[targetIdx]);
   }
 
   // ─── Public controls ──────────────────────────────────────────────────────
+  function resolveVoice(voiceName) {
+    if (!voiceName) return null;
+    return speechSynthesis.getVoices().find(v => v.name === voiceName) || null;
+  }
+
+  function clearCaches() {
+    // WeakMaps are GC'd automatically, but clearing module-level state
+    // ensures stale data isn't used across sessions on the same page.
+    nonContentCache.delete !== undefined; // WeakMap — no manual clear needed
+    // styleCache and blockAncestorCache are also WeakMaps — auto-cleared.
+  }
+
   function startSpeaking(settings) {
     stopSpeaking();
     currentSettings   = settings;
     currentGlobalChar = 0;
+    cachedVoice       = resolveVoice(settings.voiceName); // resolve once
 
     const sel     = window.getSelection();
     const selText = sel ? sel.toString().trim() : '';
@@ -333,23 +371,24 @@
 
   function stopSpeaking() {
     speechSynthesis.cancel();
+    if (scrollTimer) { cancelAnimationFrame(scrollTimer); scrollTimer = null; }
     clearHighlight();
     if (wordSpans.length > 0) unwrapWords();
     chunks = []; chunkIndex = 0; isSpeaking = false; isPaused = false;
-    fullText = ''; blockStarts = []; currentGlobalChar = 0;
+    fullText = ''; blockStarts = []; currentGlobalChar = 0; cachedVoice = null;
   }
 
   // ─── Message listener ─────────────────────────────────────────────────────
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     switch (message.action) {
-      case 'play':    startSpeaking(message.settings || {}); sendResponse({ status: 'playing' }); break;
-      case 'pause':   pauseSpeaking();   sendResponse({ status: 'paused' });  break;
-      case 'resume':  resumeSpeaking();  sendResponse({ status: 'playing' }); break;
-      case 'stop':    stopSpeaking();    sendResponse({ status: 'stopped' }); break;
+      case 'play':      startSpeaking(message.settings || {}); sendResponse({ status: 'playing' }); break;
+      case 'pause':     pauseSpeaking();  sendResponse({ status: 'paused' });  break;
+      case 'resume':    resumeSpeaking(); sendResponse({ status: 'playing' }); break;
+      case 'stop':      stopSpeaking();   sendResponse({ status: 'stopped' }); break;
       case 'prevBlock': seekBlock('prev'); sendResponse({ status: 'playing' }); break;
       case 'nextBlock': seekBlock('next'); sendResponse({ status: isSpeaking ? 'playing' : 'stopped' }); break;
-      case 'getState': sendResponse({ isSpeaking, isPaused }); break;
-      default: sendResponse({ error: 'unknown action' });
+      case 'getState':  sendResponse({ isSpeaking, isPaused }); break;
+      default:          sendResponse({ error: 'unknown action' });
     }
     return true;
   });

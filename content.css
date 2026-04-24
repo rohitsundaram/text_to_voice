@@ -1,8 +1,4 @@
-.tts-word-span {
-  border-radius: 3px;
-  transition: background-color 0.1s ease, color 0.1s ease;
-}
-
+/* Only .tts-highlight needs styling — .tts-word-span is a structural class only */
 .tts-highlight {
   background-color: #FFEB3B !important;
   color: #000 !important;
