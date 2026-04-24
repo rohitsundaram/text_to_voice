@@ -173,8 +173,8 @@
   // Next block
   btnNext.addEventListener('click', async () => {
     try {
-      await sendToContent({ action: 'nextBlock' });
-      setUIState('playing');
+      const resp = await sendToContent({ action: 'nextBlock' });
+      setUIState(resp?.status === 'stopped' ? 'idle' : 'playing');
     } catch (e) {
       console.error('TTS next error:', e);
     }

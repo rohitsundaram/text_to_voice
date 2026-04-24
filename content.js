@@ -277,7 +277,12 @@
 
     let targetIdx;
     if (direction === 'next') {
-      targetIdx = Math.min(curBlockIdx + 1, blockStarts.length - 1);
+      // Already on the last block — finish cleanly instead of replaying it
+      if (curBlockIdx >= blockStarts.length - 1) {
+        stopSpeaking();
+        return;
+      }
+      targetIdx = curBlockIdx + 1;
     } else {
       // If we're well into the current block, replay it; otherwise go to previous
       const charsIntoBlock = currentGlobalChar - blockStarts[curBlockIdx];
@@ -342,7 +347,7 @@
       case 'resume':  resumeSpeaking();  sendResponse({ status: 'playing' }); break;
       case 'stop':    stopSpeaking();    sendResponse({ status: 'stopped' }); break;
       case 'prevBlock': seekBlock('prev'); sendResponse({ status: 'playing' }); break;
-      case 'nextBlock': seekBlock('next'); sendResponse({ status: 'playing' }); break;
+      case 'nextBlock': seekBlock('next'); sendResponse({ status: isSpeaking ? 'playing' : 'stopped' }); break;
       case 'getState': sendResponse({ isSpeaking, isPaused }); break;
       default: sendResponse({ error: 'unknown action' });
     }
