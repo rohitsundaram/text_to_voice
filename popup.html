@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Text to Voice</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      background: #f5f6fa;
+      color: #2d2d2d;
+      width: 300px;
+      user-select: none;
+    }
+
+    /* ── Header ── */
+    .header {
+      background: #fff;
+      padding: 14px 16px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid #e8e8e8;
+    }
+    .header-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .header-icon {
+      font-size: 20px;
+      line-height: 1;
+    }
+    .header-title {
+      font-size: 15px;
+      font-weight: 700;
+      color: #1a1a1a;
+      letter-spacing: -0.2px;
+    }
+    .status-badge {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 10px;
+      border-radius: 20px;
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.2px;
+      text-transform: uppercase;
+      background: #eee;
+      color: #888;
+      transition: all 0.25s;
+    }
+    .status-badge.playing {
+      background: #e8f5e9;
+      color: #2e7d32;
+    }
+    .status-badge.paused {
+      background: #fff3e0;
+      color: #e65100;
+    }
+    .status-dot {
+      width: 6px; height: 6px;
+      border-radius: 50%;
+      background: currentColor;
+      flex-shrink: 0;
+    }
+    .status-badge.playing .status-dot {
+      animation: pulse 1s infinite;
+    }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; }
+      50%       { opacity: 0.3; }
+    }
+
+    /* ── Main controls ── */
+    .controls {
+      background: #fff;
+      padding: 20px 12px 18px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      border-bottom: 1px solid #e8e8e8;
+    }
+
+    .btn {
+      border: none;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 5px;
+      background: none;
+      outline: none;
+      transition: transform 0.12s, opacity 0.12s;
+      padding: 0;
+    }
+    .btn:active { transform: scale(0.93); }
+    .btn:disabled { opacity: 0.3; cursor: default; pointer-events: none; }
+
+    .btn-icon {
+      border-radius: 50%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transition: background 0.15s, box-shadow 0.15s;
+    }
+    .btn-label {
+      font-size: 10px;
+      font-weight: 600;
+      letter-spacing: 0.3px;
+      text-transform: uppercase;
+      color: #888;
+    }
+
+    /* Small utility buttons (prev, stop, next) */
+    .btn-sm .btn-icon {
+      width: 42px; height: 42px;
+      background: #f0f0f0;
+      font-size: 15px;
+      color: #444;
+    }
+    .btn-sm:hover:not(:disabled) .btn-icon { background: #e0e0e0; }
+
+    /* Stop — slightly tinted */
+    .btn-stop .btn-icon { color: #e53e3e; }
+
+    /* Play / Pause toggle — primary action */
+    .btn-playpause .btn-icon {
+      width: 62px; height: 62px;
+      background: #4f46e5;
+      font-size: 24px;
+      color: #fff;
+      box-shadow: 0 4px 14px rgba(79,70,229,0.4);
+    }
+    .btn-playpause:hover:not(:disabled) .btn-icon {
+      background: #4338ca;
+      box-shadow: 0 6px 18px rgba(79,70,229,0.55);
+    }
+    .btn-playpause.is-playing .btn-icon {
+      background: #059669;
+      box-shadow: 0 4px 14px rgba(5,150,105,0.4);
+    }
+    .btn-playpause.is-playing:hover:not(:disabled) .btn-icon {
+      background: #047857;
+    }
+    .btn-playpause .btn-label { color: #4f46e5; font-size: 11px; }
+    .btn-playpause.is-playing .btn-label { color: #059669; }
+
+    /* ── Settings panel ── */
+    .settings {
+      padding: 14px 16px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      background: #f5f6fa;
+    }
+
+    .setting-row {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .setting-label {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+      color: #999;
+    }
+    .setting-value {
+      font-size: 12px;
+      font-weight: 700;
+      color: #4f46e5;
+      text-transform: none;
+      letter-spacing: 0;
+    }
+
+    /* Voice selector */
+    select {
+      width: 100%;
+      background: #fff;
+      border: 1.5px solid #e0e0e0;
+      border-radius: 8px;
+      color: #1a1a1a;
+      padding: 8px 32px 8px 10px;
+      font-size: 13px;
+      cursor: pointer;
+      outline: none;
+      appearance: none;
+      -webkit-appearance: none;
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath fill='%23999' d='M5 6L0 0h10z'/%3E%3C/svg%3E");
+      background-repeat: no-repeat;
+      background-position: right 10px center;
+    }
+    select:focus { border-color: #4f46e5; }
+
+    /* Range sliders */
+    input[type="range"] {
+      -webkit-appearance: none;
+      width: 100%;
+      height: 4px;
+      border-radius: 4px;
+      background: #ddd;
+      outline: none;
+      cursor: pointer;
+    }
+    input[type="range"]::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      width: 18px; height: 18px;
+      border-radius: 50%;
+      background: #4f46e5;
+      cursor: pointer;
+      box-shadow: 0 1px 4px rgba(79,70,229,0.4);
+      transition: transform 0.1s;
+    }
+    input[type="range"]::-webkit-slider-thumb:hover {
+      transform: scale(1.15);
+    }
+
+    /* ── Footer tip ── */
+    .tip {
+      padding: 8px 16px 12px;
+      font-size: 11px;
+      color: #bbb;
+      text-align: center;
+      line-height: 1.5;
+      background: #f5f6fa;
+    }
+  </style>
+</head>
+<body>
+
+  <!-- Header -->
+  <div class="header">
+    <div class="header-left">
+      <span class="header-icon">🔊</span>
+      <span class="header-title">Text to Voice</span>
+    </div>
+    <div class="status-badge" id="status-badge">
+      <span class="status-dot"></span>
+      <span id="status-text">Ready</span>
+    </div>
+  </div>
+
+  <!-- Controls -->
+  <div class="controls">
+
+    <!-- Previous block -->
+    <button class="btn btn-sm" id="btn-prev" title="Previous paragraph / bullet" disabled>
+      <span class="btn-icon">⏮</span>
+      <span class="btn-label">Prev</span>
+    </button>
+
+    <!-- Stop -->
+    <button class="btn btn-sm btn-stop" id="btn-stop" title="Stop reading" disabled>
+      <span class="btn-icon">⏹</span>
+      <span class="btn-label">Stop</span>
+    </button>
+
+    <!-- Play / Pause toggle -->
+    <button class="btn btn-playpause" id="btn-playpause" title="Play">
+      <span class="btn-icon" id="playpause-icon">▶</span>
+      <span class="btn-label" id="playpause-label">Play</span>
+    </button>
+
+    <!-- Next block -->
+    <button class="btn btn-sm" id="btn-next" title="Next paragraph / bullet" disabled>
+      <span class="btn-icon">⏭</span>
+      <span class="btn-label">Next</span>
+    </button>
+
+  </div>
+
+  <!-- Settings -->
+  <div class="settings">
+
+    <div class="setting-row">
+      <div class="setting-label">
+        <span>Voice</span>
+      </div>
+      <select id="voice-select">
+        <option value="">System Default</option>
+      </select>
+    </div>
+
+    <div class="setting-row">
+      <div class="setting-label">
+        <span>Speed</span>
+        <span class="setting-value" id="rate-val">1.0×</span>
+      </div>
+      <input type="range" id="rate-range" min="0.5" max="2.5" step="0.1" value="1.0" />
+    </div>
+
+    <div class="setting-row">
+      <div class="setting-label">
+        <span>Pitch</span>
+        <span class="setting-value" id="pitch-val">1.0</span>
+      </div>
+      <input type="range" id="pitch-range" min="0.5" max="2.0" step="0.1" value="1.0" />
+    </div>
+
+  </div>
+
+  <p class="tip">Press Play to read the page. Select text first to read only that part.</p>
+
+  <script src="popup.js"></script>
+</body>
+</html>

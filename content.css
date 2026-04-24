@@ -1,0 +1,12 @@
+.tts-word-span {
+  border-radius: 3px;
+  transition: background-color 0.1s ease, color 0.1s ease;
+}
+
+.tts-highlight {
+  background-color: #FFEB3B !important;
+  color: #000 !important;
+  border-radius: 3px;
+  box-shadow: 0 0 0 1px rgba(255, 193, 7, 0.6);
+  transition: background-color 0.08s ease, color 0.08s ease;
+}
